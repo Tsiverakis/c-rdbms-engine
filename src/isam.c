@@ -5,72 +5,19 @@
 #include <unistd.h>
 
 /* File Scoped Engine State */
-long total_ios = 0;
-
-static ISAM_OpenFile  open_files[BF_MAX_OPEN_FILES];
+static ISAM_OpenFile open_files[BF_MAX_OPEN_FILES];
 static ISAM_ErrorCode ISAM_errno=ISAM_OK;
-static int debug_pinned_count=0;
 
 
 static int is_valid_op(int op){
-  return op==EQUAL || op==LESS_THAN || op==GREATER_THAN;
+    return op==EQUAL || op==LESS_THAN || op==GREATER_THAN || op==LESS_EQUAL || op==GREATER_EQUAL;
 }
 
-static int key_matches_op(const void *key, const void *value, int op, int attr_id, int attr_len);
-static int iter_query_changed(const ISAM_Iterator *it, const void *value, int op, int attr_id, int attr_len);
-static void iter_save_query(ISAM_Iterator *it, const void *value, int op, int attr_id, int attr_len);
+static int key_matches_op(const void *key, const void *value, int op, AttrType attr_type, int attr_len);
+static int iter_query_changed(const ISAM_Iterator *it, const void *value, int op, AttrType attr_type, int attr_len);
+static void iter_save_query(ISAM_Iterator *it, const void *value, int op, AttrType attr_type, int attr_len);
 static int find_l1_start_block_sorted(ISAM_OpenFile *slot, const void *value, int strict_less);
-static int should_stop_early_sorted(const void *key, const void *value, int op, int attr_id, int attr_len);
-
-/* BF Wrappers & I/O / Pin Accounting */
-
-/* Calls BF_GetBlock, increments total_ios and debug_pinned_count on BF_OK */
-static BF_ErrorCode isam_bf_get_block(int desc, int block_num, BF_Block *block) {
-    
-    if ( block == NULL || desc < 0 || block_num < 0){
-        return BF_ERROR;
-    }
-
-    BF_ErrorCode return_val = BF_GetBlock(desc, block_num, block);
-
-    if (return_val == BF_OK ){
-        total_ios = total_ios + 1;
-        debug_pinned_count = debug_pinned_count + 1;
-    }
-
-    return return_val;
-}
-
-/* Calls BF_AllocateBlock, increments total_ios and debug_pinned_count on BF_OK */
-static BF_ErrorCode isam_bf_allocate_block(int desc, BF_Block *block) {
-    if ( block == NULL || desc < 0 ){
-        return BF_ERROR;
-    }
-
-    BF_ErrorCode return_val = BF_AllocateBlock(desc, block);
-
-    if (return_val == BF_OK ){
-        total_ios = total_ios + 1;
-        debug_pinned_count = debug_pinned_count + 1;
-    }
-
-    return return_val;
-}
-
-/* Calls BF_UnpinBlock, decrements debug_pinned_count on BF_OK */
-static BF_ErrorCode isam_bf_unpin_block(BF_Block *block) {
-    if ( block == NULL ){
-        return BF_ERROR;
-    }
-
-    BF_ErrorCode return_val = BF_UnpinBlock(block);
-
-    if (return_val == BF_OK ){
-        debug_pinned_count = debug_pinned_count - 1;
-    }
-
-    return return_val;
-}
+static int should_stop_early_sorted(const void *key, const void *value, int op, AttrType attr_type, int attr_len);
 
 /* Open-File Table Helpers */
 
@@ -117,36 +64,20 @@ static int is_file_open(const char *filename) {
 
 /* Attribute Validation Helper */
 
-/* Validates (attrName, attrLen) against the 5 Record attributes:
- *   "id" (4) -> 0, "firstname" (25) -> 1, "lastname" (20) -> 2,
- *   "postcode" (4) -> 3, "city" (20) -> 4.
- * Returns attr_id (0..4) on match, or -1 on invalid name/length */
-static int resolve_attr_id(const char *attrName, int attrLen) {
-    if ( attrName == NULL ){
-        return -1;
+/* Validates (attr_type, attr_len):
+ * TYPE_INT -> 4, TYPE_FLOAT -> 4, TYPE_CHAR -> 1..ISAM_MAX_KEY_LEN.
+ * Returns 1 if valid, 0 otherwise */
+static int is_valid_attr_spec(AttrType attr_type, int attr_len) {
+    switch (attr_type) {
+        case TYPE_INT:
+            return attr_len == (int)sizeof(int);
+        case TYPE_FLOAT:
+            return attr_len == (int)sizeof(float);
+        case TYPE_CHAR:
+            return attr_len >= 1 && attr_len <= ISAM_MAX_KEY_LEN;
+        default:
+            return 0;
     }
-
-    if ( strcmp(attrName, "id") == 0 && attrLen == 4 ){
-        return ISAM_ATTR_ID;
-    }
-
-    if ( strcmp(attrName, "firstname") == 0 && attrLen == 25){
-        return ISAM_ATTR_FIRSTNAME;
-    }
-
-    if ( strcmp(attrName, "lastname") == 0 && attrLen == 20 ){
-        return ISAM_ATTR_LASTNAME;
-    }
-
-    if ( strcmp(attrName, "postcode") == 0 && attrLen == 4 ){
-        return ISAM_ATTR_POSTCODE;
-    }
-
-    if ( strcmp(attrName, "city") == 0 && attrLen == 20 ){
-        return ISAM_ATTR_CITY;
-    }
-
-    return -1;
 }
 
 /* Zero-Malloc Block & Entry Codec */
@@ -173,7 +104,7 @@ static void set_num_entries(char *block_data, int count) {
 }
 
 /* Returns pointer to slot s inside a Level 1 or Level 2 block:
- *   block_data + ISAM_BLOCK_HEADER_SIZE + slot * entry_size */
+ * block_data + ISAM_BLOCK_HEADER_SIZE + slot * entry_size */
 static char *get_slot_ptr(char *block_data, int slot, int entry_size) {
     if ( block_data == NULL || slot < 0 || entry_size <= 0){
         return NULL;
@@ -199,26 +130,34 @@ static int read_entry_block_id(const char *entry, int attr_len) {
 }
 
 /* Writes (key, block_id) into slot without malloc or unaligned casts
- * For int keys (id, postcode): memcpy 4 bytes
+ * For int/float keys: memcpy 4 bytes
  * For string keys: memset(dst, 0, attr_len), then strncpy(dst, key, attr_len)
  * Always write block_id at (dst + attr_len) via memcpy */
-static void write_entry( char *block_data, int slot, int attr_id, int attr_len, const void *key, int block_id ) {
+static void write_entry( char *block_data, int slot, AttrType attr_type, int attr_len, const void *key, int block_id ) {
     if ( block_data == NULL || key ==NULL || attr_len <=0){
         return;
     }
 
-    int entry_size = attr_len + sizeof(int);
+    int entry_size = attr_len + (int)sizeof(int);
     char *dest = get_slot_ptr(block_data, slot, entry_size);
     if ( dest == NULL){
         return;
-    } 
+    }  
 
-    if ( attr_id == ISAM_ATTR_ID || attr_id == ISAM_ATTR_POSTCODE){
+    if ( attr_type == TYPE_INT ){
         memcpy(dest, key, sizeof(int));
 
+    }else if ( attr_type == TYPE_FLOAT ){
+        float f = 0.0f;
+        memcpy(&f, key, sizeof(float));
+        if ( f == 0.0f ){
+            f = 0.0f;
+        }
+        memcpy(dest, &f, sizeof(float));
+
     }else{
-        memset(dest, 0, attr_len);
-        strncpy(dest, (const char *)key, attr_len);
+        memset(dest, 0, (size_t)attr_len);
+        strncpy(dest, (const char *)key, (size_t)attr_len);
 
     }
 
@@ -228,12 +167,12 @@ static void write_entry( char *block_data, int slot, int attr_id, int attr_len, 
 /* Unified Comparators */
 
 /* Compares two raw keys (no block_id) */
-static int compare_keys( const void *key_a, const void *key_b, int attr_id, int attr_len ) {
+static int compare_keys( const void *key_a, const void *key_b, AttrType attr_type, int attr_len ) {
     if ( key_a == NULL || key_b == NULL || attr_len <= 0){
         return 0;
     }
 
-    if ( attr_id == ISAM_ATTR_ID || attr_id == ISAM_ATTR_POSTCODE){
+    if ( attr_type == TYPE_INT ){
         int a = 0, b = 0;
         memcpy( &a, key_a, sizeof(int));
         memcpy( &b, key_b, sizeof(int));
@@ -246,18 +185,31 @@ static int compare_keys( const void *key_a, const void *key_b, int attr_id, int 
         }
 
         return 0;
+    }else if ( attr_type == TYPE_FLOAT ){
+        float a = 0.0f, b = 0.0f;
+        memcpy( &a, key_a, sizeof(float));
+        memcpy( &b, key_b, sizeof(float));
+
+        if ( a < b ){
+            return -1;
+        }
+        if ( a > b ){
+            return 1;
+        }
+
+        return 0;
     }else{
-        return strncmp((const char *)key_a, (const char *)key_b, attr_len);
+        return strncmp((const char *)key_a, (const char *)key_b, (size_t)attr_len);
     }
 }
 
 /* Compares two packed (key, block_id) entries directly inside BF buffers */
-static int compare_entries( const char *a, const char *b, int attr_id, int attr_len ) {
+static int compare_entries( const char *a, const char *b, AttrType attr_type, int attr_len ) {
     if( a == NULL || b == NULL || attr_len <= 0){
         return 0;
     }
 
-    int compare = compare_keys( a, b, attr_id, attr_len);
+    int compare = compare_keys( a, b, attr_type, attr_len);
     if (compare != 0){
         return compare;
     }
@@ -280,8 +232,8 @@ static int compare_entries( const char *a, const char *b, int attr_id, int attr_
 
 /* Checks if a key from the index satisfies the query condition
  * against the target value. Returns 1 on match, 0 otherwise */
-static int key_matches_op(const void *key, const void *value, int op, int attr_id, int attr_len){
-    int cmp=compare_keys(key, value, attr_id, attr_len);
+static int key_matches_op(const void *key, const void *value, int op, AttrType attr_type, int attr_len){
+    int cmp=compare_keys(key, value, attr_type, attr_len);
 
     if(op==EQUAL){
         return cmp==0;
@@ -295,6 +247,14 @@ static int key_matches_op(const void *key, const void *value, int op, int attr_i
         return cmp>0;
     }
 
+    if(op==LESS_EQUAL){
+        return cmp<=0;
+    }
+
+    if(op==GREATER_EQUAL){
+        return cmp>=0;
+    }
+
     return 0;
 }
 
@@ -302,25 +262,27 @@ static int key_matches_op(const void *key, const void *value, int op, int attr_i
 /* Checks whether this GetNextEntry call is a brand new query or a continuation
  * of the previous one. Returns 1 if the iterator needs to reset, 0 if it can
  * just keep scanning from where it left off */
-static int iter_query_changed(const ISAM_Iterator *it, const void *value, int op, int attr_id, int attr_len){
+static int iter_query_changed(const ISAM_Iterator *it, const void *value, int op, AttrType attr_type, int attr_len){
     /* No active scan yet, or the caller switched operator */
     if(!it->active || it->last_op!=op){
         return 1;
     }
 
     /* Same operator, so check if the target value changed */
-    return compare_keys(it->last_value, value, attr_id, attr_len)!=0;
+    return compare_keys(it->last_value, value, attr_type, attr_len)!=0;
 }
 
 
 /* Snapshots the current querys value and operator into the iterator so future
  * GetNextEntry calls can tell if they are continuing the same scan */
-static void iter_save_query(ISAM_Iterator *it, const void *value, int op, int attr_id, int attr_len){
+static void iter_save_query(ISAM_Iterator *it, const void *value, int op, AttrType attr_type, int attr_len){
     /* Clear old bytes first so leftover characters from a longer query don't mess up comparisons */
     memset(it->last_value, 0, sizeof(it->last_value));
 
-    if(attr_id==ISAM_ATTR_ID || attr_id==ISAM_ATTR_POSTCODE){
+    if(attr_type==TYPE_INT){
         memcpy(it->last_value, value, sizeof(int));
+    }else if(attr_type==TYPE_FLOAT){
+        memcpy(it->last_value, value, sizeof(float));
     }else{
         int copy_len=attr_len;
 
@@ -339,10 +301,10 @@ static void iter_save_query(ISAM_Iterator *it, const void *value, int op, int at
 /* Uses the Level 2 sparse directory to figure out which Level 1 block to start
  * scanning from a sorted index instead of reading from block 1 every time
  * Each L2 entry stores (min_key_of_L1_block, l1_block_id)
- *   strict_less == 1 (for EQUAL): picks the last L1 block whose min_key < value,
- *       so it  doesn't miss duplicates that started in the previous block
- *   strict_less == 0 (for GREATER_THAN): picks the last L1 block whose min_key <= value,
- *       since any block before it can only contain keys <= value
+ * strict_less == 1 (for EQUAL / GREATER_EQUAL): picks the last L1 block whose min_key < value,
+ * so it doesn't miss duplicates that started in the previous block
+ * strict_less == 0 (for GREATER_THAN): picks the last L1 block whose min_key <= value,
+ * since any block before it can only contain keys <= value
  * Falls back to block 1 if there is no Level 2 or on any read error */
 static int find_l1_start_block_sorted(ISAM_OpenFile *slot, const void *value, int strict_less){
     ISAM_info *info=slot->info;
@@ -365,7 +327,7 @@ static int find_l1_start_block_sorted(ISAM_OpenFile *slot, const void *value, in
     for(int b=0; b<info->level2_blocks; b++){
         int l2_id=info->level2_start_block+b;
 
-        if(isam_bf_get_block(slot->fileDesc, l2_id, l2_block)!=BF_OK){
+        if(db_bf_get_block(slot->fileDesc, l2_id, l2_block)!=BF_OK){
             BF_Block_Destroy(&l2_block);
             return 1;
         }
@@ -380,7 +342,7 @@ static int find_l1_start_block_sorted(ISAM_OpenFile *slot, const void *value, in
                 continue;
             }
 
-            int cmp=compare_keys(entry, value, info->attr_id, info->attr_len);
+            int cmp=compare_keys(entry, value, info->attr_type, info->attr_len);
             if((strict_less && cmp<0) || (!strict_less && cmp<=0)){
                 /* This L1 block is still a valid starting candidate; keep advancing */
                 int target_l1 = read_entry_block_id(entry, info->attr_len);
@@ -393,10 +355,10 @@ static int find_l1_start_block_sorted(ISAM_OpenFile *slot, const void *value, in
                  * to exit instead of returning here so l2_block still gets unpinned below */
                 s=count;
                 b=info->level2_blocks;
-            }           
+            }  
         }
 
-        isam_bf_unpin_block(l2_block);
+        db_bf_unpin_block(l2_block);
     }
 
     BF_Block_Destroy(&l2_block);
@@ -406,13 +368,13 @@ static int find_l1_start_block_sorted(ISAM_OpenFile *slot, const void *value, in
 
 /* Tells GetNextEntry when a sorted scan can bail out early because no later
  * entry in Level 1 can possibly match anymore
- *   EQUAL: once key > value, we've passed all matches
- *   LESS_THAN: once key >= value, nothing else will be smaller
- *   GREATER_THAN: always 0, since every remaining entry is also greater */
-static int should_stop_early_sorted(const void *key, const void *value, int op, int attr_id, int attr_len){
-    int cmp=compare_keys(key, value, attr_id, attr_len);
+ * EQUAL / LESS_EQUAL: once key > value, we've passed all matches
+ * LESS_THAN: once key >= value, nothing else will be smaller
+ * GREATER_THAN / GREATER_EQUAL: always 0, since every remaining entry is also greater */
+static int should_stop_early_sorted(const void *key, const void *value, int op, AttrType attr_type, int attr_len){
+    int cmp=compare_keys(key, value, attr_type, attr_len);
 
-    if(op==EQUAL && cmp>0){
+    if((op==EQUAL || op==LESS_EQUAL) && cmp>0){
         return 1;
     }
     if(op==LESS_THAN && cmp>=0){
@@ -439,15 +401,15 @@ static char *chunk_entry_ptr(char **ptrs, int idx, const ISAM_info *info ){
 /* Swap 2 entries in place using a stack buffer */
 static void swap_entries(char *a, char *b, int entry_size ){
     
-    if ( a == NULL || b == NULL || a == b || entry_size <= 0 || entry_size > 32){
+    if ( a == NULL || b == NULL || a == b || entry_size <= 0 || entry_size > BF_BLOCK_SIZE - ISAM_BLOCK_HEADER_SIZE){
         return;
     }
 
     /* swap in place using a fixed stack */
-    char tmp[32];
-    memcpy( tmp, a, entry_size );
-    memcpy(a, b, entry_size );
-    memcpy( b, tmp, entry_size );
+    char tmp[BF_BLOCK_SIZE];
+    memcpy( tmp, a, (size_t)entry_size );
+    memcpy(a, b, (size_t)entry_size );
+    memcpy( b, tmp, (size_t)entry_size );
 
 }
 
@@ -467,7 +429,7 @@ static void heap_sift_down( char **ptrs, int heap_size,int root, const ISAM_info
         if ( left < heap_size) {
             char *left_ptr = chunk_entry_ptr(ptrs, left, info);
             char *largest_ptr = chunk_entry_ptr(ptrs, largest, info);
-            if ( compare_entries(left_ptr, largest_ptr, info->attr_id, info->attr_len)  > 0){
+            if ( compare_entries(left_ptr, largest_ptr, info->attr_type, info->attr_len) > 0){
                 largest = left;
             }
         }
@@ -476,7 +438,7 @@ static void heap_sift_down( char **ptrs, int heap_size,int root, const ISAM_info
         if ( right < heap_size ) {
             char *right_ptr = chunk_entry_ptr(ptrs, right, info);
             char *largest_ptr = chunk_entry_ptr(ptrs, largest, info);
-            if ( compare_entries(right_ptr, largest_ptr, info->attr_id, info->attr_len)  > 0){
+            if ( compare_entries(right_ptr, largest_ptr, info->attr_type, info->attr_len) > 0){
                 largest = right;
             }
         }
@@ -520,9 +482,9 @@ static void heapsort_chunk(char **ptrs, int total_entries, const ISAM_info *info
 typedef struct MergeCursor {
     long cur_block;   /* 0-based logical block index currently pinned for this run */
     long end_block;   /* exclusive logical block index where this run ends */
-    int  cur_slot;    /* index of the next unread entry inside cur_block */
-    int  num_entries; /* total number of valid entries stored in cur_block */
-    int  active;      /* 1 = this run still has unread entries, 0 = run is finished */
+    int cur_slot;     /* index of the next unread entry inside cur_block */
+    int num_entries;  /* total number of valid entries stored in cur_block */
+    int active;       /* 1 = this run still has unread entries, 0 = run is finished */
 } MergeCursor;
 
 /*
@@ -530,16 +492,16 @@ typedef struct MergeCursor {
  * into a single larger sorted run appended to out_desc
  *
  * Parameters:
- *   in_desc      - BF file descriptor to read sorted runs from (.isam on Pass 1, temp file later)
- *   in_base      - starting physical block offset in in_desc (1 for .isam because Block 0 is metadata; 0 for temp files)
- *   out_desc     - BF file descriptor of the output temp file receiving the merged run
- *   group_start  - logical block index where the 1st run of this merge group begins
- *   run_len      - length (in blocks) of each input run in the current pass
- *   total_blocks - total number of Level 1 blocks clamps the last shorter run
- *   W            - max runs merged at once (M - 1, leaving 1 buffer slot for out_buf)
- *   info         - ISAM metadata (entry_size, max_entries_per_block, attr_id, attr_len)
- *   in_bufs      - array of W pre-initialized BF_Block* handles (1 pinned block per input run)
- *   out_buf      - 1 pre-initialized BF_Block* handle for writing merged output blocks
+ * in_desc      - BF file descriptor to read sorted runs from (.isam on Pass 1, temp file later)
+ * in_base      - starting physical block offset in in_desc (1 for .isam because Block 0 is metadata; 0 for temp files)
+ * out_desc     - BF file descriptor of the output temp file receiving the merged run
+ * group_start  - logical block index where the 1st run of this merge group begins
+ * run_len      - length (in blocks) of each input run in the current pass
+ * total_blocks - total number of Level 1 blocks clamps the last shorter run
+ * W            - max runs merged at once (M - 1, leaving 1 buffer slot for out_buf)
+ * info         - ISAM metadata (entry_size, max_entries_per_block, attr_type, attr_len)
+ * in_bufs      - array of W pre-initialized BF_Block* handles (1 pinned block per input run)
+ * out_buf      - 1 pre-initialized BF_Block* handle for writing merged output blocks
  *
  * Pin budget: at most W input blocks + 1 output block = M blocks pinned at any instant.
  * Returns 0 on success, -1 on any BF or bounds error
@@ -552,9 +514,9 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
 
     /*
      * Per run state arrays (zero-initialized so error rollback never sees garbage):
-     *   cursors[i]: reading position of run i
-     *   in_ptrs[i]: raw byte pointer into the pinned BF buffer of run i's current block
-     *   in_pinned[i]: 1 if in_bufs[i] currently holds a pinned block (needed for safe rollback)
+     * cursors[i]: reading position of run i
+     * in_ptrs[i]: raw byte pointer into the pinned BF buffer of run i's current block
+     * in_pinned[i]: 1 if in_bufs[i] currently holds a pinned block (needed for safe rollback)
      */
     MergeCursor cursors[ISAM_BUFFERS_FOR_SORTING];
     char *in_ptrs[ISAM_BUFFERS_FOR_SORTING];
@@ -563,10 +525,10 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
     memset(in_ptrs, 0, sizeof(in_ptrs));
     memset(in_pinned, 0, sizeof(in_pinned));
 
-    int g = 0; /* actual number of runs in this group (may be < W at the end of a pass) */
-    int active_runs = 0; /* how many runs in this group still have entries left to merge */
-    int out_pinned = 0; /* 1 if out_buf currently holds an open output block waiting to be flushed */
-    int out_count = 0; /* how many merged entries have been written into out_buf so far */
+    int g = 0;            /* actual number of runs in this group (may be < W at the end of a pass) */
+    int active_runs = 0;  /* how many runs in this group still have entries left to merge */
+    int out_pinned = 0;   /* 1 if out_buf currently holds an open output block waiting to be flushed */
+    int out_count = 0;    /* how many merged entries have been written into out_buf so far */
     char *out_ptr = NULL; /* raw byte pointer into out_buf's 512-byte BF buffer */
 
     /*
@@ -587,7 +549,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
         }
 
         /* Pin the first physical block (in_base + r_start) of run i into in_bufs[i] */
-        if (isam_bf_get_block(in_desc, (int)(in_base + r_start), in_bufs[i]) != BF_OK) {
+        if (db_bf_get_block(in_desc, (int)(in_base + r_start), in_bufs[i]) != BF_OK) {
             goto cleanup_error;
         }
         in_pinned[i] = 1;
@@ -612,7 +574,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
 
         /* If the block is unexpectedly empty, immediately unpin and mark inactive; else activate */
         if (count == 0) {
-            if (isam_bf_unpin_block(in_bufs[i]) != BF_OK) {
+            if (db_bf_unpin_block(in_bufs[i]) != BF_OK) {
                 goto cleanup_error;
             }
             in_pinned[i] = 0;
@@ -632,8 +594,8 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
      * entry among the front elements of all active runs and emit it to out_buf.
      */
     while (active_runs > 0) {
-        int best = -1;          /* index of the run holding the smallest current entry */
-        char *best_ptr = NULL;  /* pointer to that smallest entry inside its pinned BF buffer */
+        int best = -1;        /* index of the run holding the smallest current entry */
+        char *best_ptr = NULL; /* pointer to that smallest entry inside its pinned BF buffer */
 
         /* Scan all active runs to find the minimum current entry */
         for (int i = 0; i < g; i++) {
@@ -648,7 +610,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
             }
 
             /* Keep the smaller entry (compares key ASC, then block_id ASC on ties) */
-            if (best == -1 || compare_entries(cand_ptr, best_ptr, info->attr_id, info->attr_len) < 0) {
+            if (best == -1 || compare_entries(cand_ptr, best_ptr, info->attr_type, info->attr_len) < 0) {
                 best = i;
                 best_ptr = cand_ptr;
             }
@@ -660,7 +622,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
          * block if the total number of entries is an exact multiple of max_entries_per_block.
          */
         if (out_pinned == 0) {
-            if (isam_bf_allocate_block(out_desc, out_buf) != BF_OK) {
+            if (db_bf_allocate_block(out_desc, out_buf) != BF_OK) {
                 goto cleanup_error;
             }
             out_pinned = 1;
@@ -680,7 +642,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
         if (dest_ptr == NULL) {
             goto cleanup_error;
         }
-        memcpy(dest_ptr, best_ptr, info->entry_size);
+        memcpy(dest_ptr, best_ptr, (size_t)info->entry_size);
         out_count = out_count + 1;
 
         /*
@@ -690,7 +652,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
         if (out_count == info->max_entries_per_block) {
             set_num_entries(out_ptr, out_count);
             BF_Block_SetDirty(out_buf);
-            if (isam_bf_unpin_block(out_buf) != BF_OK) {
+            if (db_bf_unpin_block(out_buf) != BF_OK) {
                 goto cleanup_error;
             }
             out_pinned = 0;
@@ -707,7 +669,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
         cursors[best].cur_slot = cursors[best].cur_slot + 1;
         if (cursors[best].cur_slot == cursors[best].num_entries) {
             /* Unpin exhausted block before reusing handle or ending run */
-            if (isam_bf_unpin_block(in_bufs[best]) != BF_OK) {
+            if (db_bf_unpin_block(in_bufs[best]) != BF_OK) {
                 goto cleanup_error;
             }
             in_pinned[best] = 0;
@@ -716,7 +678,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
             cursors[best].cur_block = cursors[best].cur_block + 1;
             if (cursors[best].cur_block < cursors[best].end_block) {
                 /* Run still has more blocks: pin the next block into the same handle */
-                if (isam_bf_get_block(in_desc, (int)(in_base + cursors[best].cur_block), in_bufs[best]) != BF_OK) {
+                if (db_bf_get_block(in_desc, (int)(in_base + cursors[best].cur_block), in_bufs[best]) != BF_OK) {
                     goto cleanup_error;
                 }
                 in_pinned[best] = 1;
@@ -737,7 +699,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
 
                 /* Safety check in case the next block has 0 entries */
                 if (count == 0) {
-                    if (isam_bf_unpin_block(in_bufs[best]) != BF_OK) {
+                    if (db_bf_unpin_block(in_bufs[best]) != BF_OK) {
                         goto cleanup_error;
                     }
                     in_pinned[best] = 0;
@@ -760,7 +722,7 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
     if (out_pinned == 1) {
         set_num_entries(out_ptr, out_count);
         BF_Block_SetDirty(out_buf);
-        if (isam_bf_unpin_block(out_buf) != BF_OK) {
+        if (db_bf_unpin_block(out_buf) != BF_OK) {
             goto cleanup_error;
         }
         out_pinned = 0;
@@ -775,12 +737,12 @@ static int merge_run_group(int in_desc, long in_base, int out_desc, long group_s
 cleanup_error:
     for (int i = 0; i < W; i++) {
         if (in_pinned[i] == 1) {
-            isam_bf_unpin_block(in_bufs[i]);
+            db_bf_unpin_block(in_bufs[i]);
         }
     }
 
     if (out_pinned == 1) {
-        isam_bf_unpin_block(out_buf);
+        db_bf_unpin_block(out_buf);
     }
 
     return -1;
@@ -818,7 +780,7 @@ static int build_level2(int isam_desc, const ISAM_info *info, int *out_l2_blocks
 
     /* Scan every sorted l1 block */
     for (int i = 1; i <= info->level1_blocks; i++){
-        if ( isam_bf_get_block(isam_desc, i, l1_buf) != BF_OK ){
+        if ( db_bf_get_block(isam_desc, i, l1_buf) != BF_OK ){
             goto cleanup_error;
         }
         l1_pinned = 1;
@@ -841,7 +803,7 @@ static int build_level2(int isam_desc, const ISAM_info *info, int *out_l2_blocks
 
         /* Allocate a new l2 block if none is currently open */
         if ( l2_pinned == 0 ){
-            if ( isam_bf_allocate_block(isam_desc, l2_buf) != BF_OK ){
+            if ( db_bf_allocate_block(isam_desc, l2_buf) != BF_OK ){
                 goto cleanup_error;
             }
 
@@ -859,10 +821,10 @@ static int build_level2(int isam_desc, const ISAM_info *info, int *out_l2_blocks
 
 
         /* Append min key, i to l2 block and unpin l1 block */
-        write_entry(l2_ptr, l2_count, info-> attr_id, info-> attr_len, min_key_ptr, i);
+        write_entry(l2_ptr, l2_count, info->attr_type, info->attr_len, min_key_ptr, i);
         l2_count = l2_count + 1;
 
-        if ( isam_bf_unpin_block(l1_buf) != BF_OK ){
+        if ( db_bf_unpin_block(l1_buf) != BF_OK ){
             goto cleanup_error;
         }
 
@@ -872,7 +834,7 @@ static int build_level2(int isam_desc, const ISAM_info *info, int *out_l2_blocks
         if ( l2_count == info->max_entries_per_block ){
             set_num_entries(l2_ptr, l2_count );
             BF_Block_SetDirty(l2_buf);
-            if ( isam_bf_unpin_block(l2_buf) != BF_OK ){
+            if ( db_bf_unpin_block(l2_buf) != BF_OK ){
                 goto cleanup_error;
             }
             l2_pinned = 0;
@@ -885,7 +847,7 @@ static int build_level2(int isam_desc, const ISAM_info *info, int *out_l2_blocks
     if ( l2_pinned == 1 ){
         set_num_entries(l2_ptr, l2_count);
         BF_Block_SetDirty(l2_buf);
-        if ( isam_bf_unpin_block(l2_buf) != BF_OK ){
+        if ( db_bf_unpin_block(l2_buf) != BF_OK ){
             goto cleanup_error;
         }
 
@@ -898,20 +860,20 @@ static int build_level2(int isam_desc, const ISAM_info *info, int *out_l2_blocks
     *out_l2_blocks = l2_blocks;
 
     return 0;
-        
+    
 
-    cleanup_error:
-        if ( l1_pinned == 1){
-            isam_bf_unpin_block(l1_buf);
-        }
+cleanup_error:
+    if ( l1_pinned == 1){
+        db_bf_unpin_block(l1_buf);
+    }
 
-        if ( l2_pinned == 1 ){
-            isam_bf_unpin_block(l2_buf);
-        }
+    if ( l2_pinned == 1 ){
+        db_bf_unpin_block(l2_buf);
+    }
 
-        BF_Block_Destroy(&l1_buf);
-        BF_Block_Destroy(&l2_buf);
-        return -1;
+    BF_Block_Destroy(&l1_buf);
+    BF_Block_Destroy(&l2_buf);
+    return -1;
     
 }
 
@@ -922,22 +884,21 @@ static int build_level2(int isam_desc, const ISAM_info *info, int *out_l2_blocks
 
 /* Public ISAM API & Queries */
 
-ISAM_ErrorCode ISAM_CreateIndex( const char *fileName, const char *attrName, const int attrLen ) {
+ISAM_ErrorCode ISAM_CreateIndex( const char *filePrefix, const char *attrName, AttrType attrType, int attrLen ) {
     /* Validate inputs */
-    if ( fileName == NULL || fileName[0] == '\0'){
+    if ( filePrefix == NULL || filePrefix[0] == '\0' || attrName == NULL || attrName[0] == '\0'){
         ISAM_errno = ISAM_ERROR;
         return ISAM_ERROR;
     }
 
-    int attr_id = resolve_attr_id(attrName, attrLen);
-    if (attr_id < 0){
+    if ( strlen(attrName) >= ISAM_ATTR_NAME_LEN || !is_valid_attr_spec(attrType, attrLen) ){
         ISAM_errno = ISAM_ERROR;
-        return  ISAM_ERROR;
+        return ISAM_ERROR;
     }
 
-    /* Build <fileName>-<attrName>.isam */
+    /* Build <filePrefix>-<attrName>.isam */
     char index_name[sizeof(open_files[0].filename)];
-    int written = snprintf(index_name, sizeof(index_name), "%s-%s.isam", fileName, attrName);
+    int written = snprintf(index_name, sizeof(index_name), "%s-%s.isam", filePrefix, attrName);
     if ( written < 0 || (size_t)written >= sizeof(index_name)){
         ISAM_errno = ISAM_ERROR;
         return ISAM_ERROR;
@@ -974,8 +935,8 @@ ISAM_ErrorCode ISAM_CreateIndex( const char *fileName, const char *attrName, con
     }
 
     
-    
-    if ( isam_bf_allocate_block(desc, block0) != BF_OK ){
+
+    if ( db_bf_allocate_block(desc, block0) != BF_OK ){
         BF_Block_Destroy(&block0);
         BF_CloseFile(desc);
         remove(index_name);
@@ -986,7 +947,7 @@ ISAM_ErrorCode ISAM_CreateIndex( const char *fileName, const char *attrName, con
     /* Zero block0 and populate isam info metadata */
     char *data = BF_Block_GetData(block0);
     if(data == NULL){
-        isam_bf_unpin_block(block0);
+        db_bf_unpin_block(block0);
         BF_Block_Destroy(&block0);
         BF_CloseFile(desc);
         remove(index_name);
@@ -999,10 +960,10 @@ ISAM_ErrorCode ISAM_CreateIndex( const char *fileName, const char *attrName, con
     ISAM_info info;
     memset(&info, 0, sizeof(ISAM_info));
     strncpy(info.magic, ISAM_MAGIC, sizeof(info.magic) - 1);
-    info.attr_id=attr_id;
+    info.attr_type=attrType;
     strncpy(info.attr_name, attrName, sizeof(info.attr_name) - 1);
     info.attr_len= attrLen;
-    info.entry_size= attrLen + sizeof(int);
+    info.entry_size= attrLen + (int)sizeof(int);
     info.max_entries_per_block = (BF_BLOCK_SIZE - ISAM_BLOCK_HEADER_SIZE) / info.entry_size;
     info.level1_blocks= 0;
     info.level2_start_block= 0;
@@ -1015,7 +976,7 @@ ISAM_ErrorCode ISAM_CreateIndex( const char *fileName, const char *attrName, con
     /* Mark dirty, unpin, destroy handel, close */
     BF_Block_SetDirty(block0);
     BF_ErrorCode unpin_err, close_err;
-    unpin_err = isam_bf_unpin_block(block0);
+    unpin_err = db_bf_unpin_block(block0);
     BF_Block_Destroy(&block0);
     close_err = BF_CloseFile(desc);
 
@@ -1062,6 +1023,12 @@ ISAM_ErrorCode ISAM_OpenIndexFile(const char *IndexFileName, int *IndexFileDesc)
         return ISAM_ERROR;
     }
 
+    /* Reject double-open of an already open index file */
+    if (is_file_open(IndexFileName) == 1){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
     /* Reserve a free slot index in open files*/
     int slot_index = find_free_slot();
     if (slot_index <0 ){
@@ -1092,7 +1059,7 @@ ISAM_ErrorCode ISAM_OpenIndexFile(const char *IndexFileName, int *IndexFileDesc)
         return ISAM_ERROR;
     }
 
-    if ( isam_bf_get_block(desc, 0, block0) != BF_OK){
+    if ( db_bf_get_block(desc, 0, block0) != BF_OK){
         BF_Block_Destroy(&block0);
         BF_CloseFile(desc);
         ISAM_errno = ISAM_ERROR;
@@ -1101,7 +1068,7 @@ ISAM_ErrorCode ISAM_OpenIndexFile(const char *IndexFileName, int *IndexFileDesc)
 
     char *data = BF_Block_GetData(block0);
     if (data == NULL ){
-        isam_bf_unpin_block(block0);
+        db_bf_unpin_block(block0);
         BF_Block_Destroy(&block0);
         BF_CloseFile(desc);
         ISAM_errno = ISAM_ERROR;
@@ -1114,9 +1081,9 @@ ISAM_ErrorCode ISAM_OpenIndexFile(const char *IndexFileName, int *IndexFileDesc)
 
     if (strncmp(info->magic, ISAM_MAGIC, sizeof(info->magic)) != 0) {
         valid = 0;
-    } else if (info->attr_name[sizeof(info->attr_name) - 1] != '\0') {
+    } else if (info->attr_name[0] == '\0' || info->attr_name[sizeof(info->attr_name) - 1] != '\0') {
         valid = 0;
-    } else if (info->attr_id < 0 || resolve_attr_id(info->attr_name, info->attr_len) != info->attr_id) {
+    } else if (!is_valid_attr_spec(info->attr_type, info->attr_len)) {
         valid = 0;
     } else if (info->entry_size != info->attr_len + (int)sizeof(int)) {
         valid = 0;
@@ -1126,12 +1093,15 @@ ISAM_ErrorCode ISAM_OpenIndexFile(const char *IndexFileName, int *IndexFileDesc)
         valid = 0;
     } else if (info->is_sorted != 0 && info->is_sorted != 1) {
         valid = 0;
+    } else if (info->is_sorted == 1 && info->level1_blocks > 0 &&
+               (info->level2_start_block != info->level1_blocks + 1 || info->level2_blocks < 1)) {
+        valid = 0;
     } else if (1L + (long)info->level1_blocks + (long)info->level2_blocks > (long)num_blocks) {
         valid = 0;
     }
 
     if ( valid == 0){
-        isam_bf_unpin_block(block0);
+        db_bf_unpin_block(block0);
         BF_Block_Destroy(&block0);
         BF_CloseFile(desc);
         ISAM_errno = ISAM_ERROR;
@@ -1169,7 +1139,7 @@ ISAM_ErrorCode ISAM_CloseIndexFile(int IndexFileDesc) {
             BF_Block_SetDirty(slot->block0);
         }
 
-        if( isam_bf_unpin_block(slot->block0) != BF_OK){
+        if( db_bf_unpin_block(slot->block0) != BF_OK){
             failed = 1;
         }
 
@@ -1198,7 +1168,7 @@ ISAM_ErrorCode ISAM_CloseIndexFile(int IndexFileDesc) {
     
 }
 
-ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entryBlockID ) {
+ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, const void *entryValue, const void *entryBlockID ) {
     /* Validate arguments, active slot */
     if ( entryValue == NULL || entryBlockID == NULL ){
         ISAM_errno = ISAM_ERROR;
@@ -1220,6 +1190,16 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
 
     ISAM_info *info = slot->info;
 
+    /* Reject NaN float keys so sorting order stays well-defined */
+    if ( info->attr_type == TYPE_FLOAT ){
+        float f = 0.0f;
+        memcpy(&f, entryValue, sizeof(float));
+        if ( f != f ){
+            ISAM_errno = ISAM_ERROR;
+            return ISAM_ERROR;
+        }
+    }
+
     /* Reject inserts on an already sorted ISAM index */
     if ( info->is_sorted != 0){
         ISAM_errno = ISAM_ERROR;
@@ -1240,7 +1220,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
 
     /* Pin the last level1 block or allocate a new one if it is empty or full */
     if ( info->level1_blocks == 0){
-        if ( isam_bf_allocate_block(desc, block_l1) != BF_OK ){
+        if ( db_bf_allocate_block(desc, block_l1) != BF_OK ){
             BF_Block_Destroy(&block_l1);
             ISAM_errno = ISAM_ERROR;
             return ISAM_ERROR;
@@ -1248,7 +1228,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
 
         data = BF_Block_GetData(block_l1);
         if ( data == NULL ){
-            isam_bf_unpin_block(block_l1);
+            db_bf_unpin_block(block_l1);
             BF_Block_Destroy(&block_l1);
             ISAM_errno = ISAM_ERROR;
             return ISAM_ERROR;
@@ -1258,7 +1238,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
         count = 0;
         allocated_new = 1;
     }else{
-        if ( isam_bf_get_block(desc, info->level1_blocks, block_l1) != BF_OK ){
+        if ( db_bf_get_block(desc, info->level1_blocks, block_l1) != BF_OK ){
             BF_Block_Destroy(&block_l1);
             ISAM_errno = ISAM_ERROR;
             return ISAM_ERROR;
@@ -1266,7 +1246,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
 
         data = BF_Block_GetData(block_l1);
         if ( data == NULL ){
-            isam_bf_unpin_block(block_l1);
+            db_bf_unpin_block(block_l1);
             BF_Block_Destroy(&block_l1);
             ISAM_errno = ISAM_ERROR;
             return ISAM_ERROR;
@@ -1274,7 +1254,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
 
         count = get_num_entries(data);
         if ( count < 0 || count > info->max_entries_per_block ){
-            isam_bf_unpin_block(block_l1);
+            db_bf_unpin_block(block_l1);
             BF_Block_Destroy(&block_l1);
             ISAM_errno = ISAM_ERROR;
             return ISAM_ERROR;
@@ -1282,13 +1262,13 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
 
         if (count == info->max_entries_per_block ){
             /* unpin full block before allocating a new one in block l1 */
-            if ( isam_bf_unpin_block(block_l1) != BF_OK ){
+            if ( db_bf_unpin_block(block_l1) != BF_OK ){
                 BF_Block_Destroy(&block_l1);
                 ISAM_errno = ISAM_ERROR;
                 return ISAM_ERROR;
             }
 
-            if ( isam_bf_allocate_block(desc, block_l1) != BF_OK ){
+            if ( db_bf_allocate_block(desc, block_l1) != BF_OK ){
                 BF_Block_Destroy(&block_l1);
                 ISAM_errno = ISAM_ERROR;
                 return ISAM_ERROR;
@@ -1297,7 +1277,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
             /* re fetch data pointer ( old one died on unpin )*/
             data = BF_Block_GetData(block_l1);
             if ( data == NULL ){
-                isam_bf_unpin_block(block_l1);
+                db_bf_unpin_block(block_l1);
                 BF_Block_Destroy(&block_l1);
                 ISAM_errno = ISAM_ERROR;
                 return ISAM_ERROR;
@@ -1311,7 +1291,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
     }
 
     /* write pair into slot count */
-    write_entry(data, count, info->attr_id, info->attr_len, entryValue, data_block_id);
+    write_entry(data, count, info->attr_type, info->attr_len, entryValue, data_block_id);
     set_num_entries(data, count + 1 );
     BF_Block_SetDirty(block_l1);
 
@@ -1323,7 +1303,7 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
     slot->meta_dirty = 1;
 
     /* unpin, destroy temp l1 */
-    BF_ErrorCode error = isam_bf_unpin_block(block_l1);
+    BF_ErrorCode error = db_bf_unpin_block(block_l1);
     BF_Block_Destroy(&block_l1);
 
     if ( error != BF_OK ){
@@ -1340,16 +1320,16 @@ ISAM_ErrorCode ISAM_InsertEntry( int IndexFileDesc, void *entryValue, void *entr
  * heap block ID) and builds the Level 2 sparse directory on top of it.
  *
  * Why this looks complex (External Merge Sort):
- *   A disk file can have thousands of 512-byte blocks, while we are strictly
- *   allowed to pin at most M = ISAM_BUFFERS_FOR_SORTING blocks in RAM at once
- *   (not counting Block 0 metadata), and we cannot malloc() arrays to hold entries.
- *   So we sort the file in 3 phases directly inside libbf's pinned block buffers:
- *     Phase 1 - Sort small chunks of <= M blocks in place (producing sorted "runs").
- *     Phase 2 - Merge those runs together (M - 1) at a time using 2 ping-pong temp
- *               files until only 1 globally sorted run remains, then copy it back.
- *               (Skipped completely if the whole index already fits in <= M blocks.)
- *     Phase 3 - Build the Level 2 sparse directory at the end of the .isam file
- *               and update Block 0 metadata so queries can now use fast lookups.
+ * A disk file can have thousands of 512-byte blocks, while we are strictly
+ * allowed to pin at most M = ISAM_BUFFERS_FOR_SORTING blocks in RAM at once
+ * (not counting Block 0 metadata), and we cannot malloc() arrays to hold entries.
+ * So we sort the file in 3 phases directly inside libbf's pinned block buffers:
+ * Phase 1 - Sort small chunks of <= M blocks in place (producing sorted "runs").
+ * Phase 2 - Merge those runs together (M - 1) at a time using 2 ping-pong temp
+ * files until only 1 globally sorted run remains, then copy it back.
+ * (Skipped completely if the whole index already fits in <= M blocks.)
+ * Phase 3 - Build the Level 2 sparse directory at the end of the .isam file
+ * and update Block 0 metadata so queries can now use fast lookups.
  */
 ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
     /*
@@ -1395,9 +1375,9 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
 
     /*
      * Prepare M reusable BF_Block handles and tracking arrays.
-     *   bufs[i]       -> handle for the i-th pinned buffer slot
-     *   ptrs[i]       -> raw byte pointer to the 512-byte payload of bufs[i]
-     *   buf_pinned[i] -> 1 while bufs[i] is pinned (so error rollback never leaks pins)
+     * bufs[i] -> handle for the i-th pinned buffer slot
+     * ptrs[i] -> raw byte pointer to the 512-byte payload of bufs[i]
+     * buf_pinned[i] -> 1 while bufs[i] is pinned (so error rollback never leaks pins)
      * Zero-initializing everything guarantees safe cleanup if any call fails early.
      */
     BF_Block *bufs[ISAM_BUFFERS_FOR_SORTING];
@@ -1414,8 +1394,8 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
      */
     char tmp_name[2][128];
     memset(tmp_name, 0, sizeof(tmp_name));
-    int tmp_desc[2] = { -1, -1 };   /* open BF file descriptors (-1 = closed) */
-    int tmp_exists[2] = { 0, 0 };   /* 1 = file exists on disk and must be remove()'d */
+    int tmp_desc[2] = { -1, -1 }; /* open BF file descriptors (-1 = closed) */
+    int tmp_exists[2] = { 0, 0 }; /* 1 = file exists on disk and must be remove()'d */
 
     /* Allocate the M lightweight BF_Block wrapper structs once and reuse them */
     for ( int i = 0; i < M; i++){
@@ -1429,9 +1409,9 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
      * PHASE 1: INITIAL RUN GENERATION (In-Place Virtual-Array Heapsort)
      * Walk through Level 1 blocks (1..l1) in chunks of up to M blocks at a time.
      * For each chunk:
-     *   1. Pin all K <= M blocks of the chunk simultaneously.
-     *   2. Treat those K blocks as one contiguous array and Heapsort them in place.
-     *   3. Mark all K blocks dirty (modified) and unpin them back to the .isam file.
+     * 1. Pin all K <= M blocks of the chunk simultaneously.
+     * 2. Treat those K blocks as one contiguous array and Heapsort them in place.
+     * 3. Mark all K blocks dirty (modified) and unpin them back to the .isam file.
      *
      * Result: Level 1 is now divided into sorted runs of M blocks each (the last
      * run may be shorter). If l1 <= M, the ENTIRE index is already sorted!
@@ -1446,7 +1426,7 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
         /* Pin all K blocks of this chunk and count how many entries they hold in total */
         int chunk_entries = 0;
         for ( int j = 0; j < K; j++){
-            if ( isam_bf_get_block(desc, i + j, bufs[j]) != BF_OK ){
+            if ( db_bf_get_block(desc, i + j, bufs[j]) != BF_OK ){
                 goto cleanup_error;
             }
             buf_pinned[j] = 1;
@@ -1460,6 +1440,9 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
             if ( count < 0 || count > info->max_entries_per_block ){
                 goto cleanup_error;
             }
+            if ( j < K - 1 && count != info->max_entries_per_block ){
+                goto cleanup_error;
+            }
 
             chunk_entries = chunk_entries + count;
         }
@@ -1470,7 +1453,7 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
         /* Write-mark and unpin all K blocks before moving to the next chunk */
         for ( int j = 0; j < K; j++ ){
             BF_Block_SetDirty(bufs[j]);
-            if ( isam_bf_unpin_block(bufs[j]) != BF_OK ){
+            if ( db_bf_unpin_block(bufs[j]) != BF_OK ){
                 goto cleanup_error;
             }
             buf_pinned[j] = 0;
@@ -1485,22 +1468,25 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
      *
      * Otherwise, we repeatedly merge groups of up to W = (M - 1) adjacent runs
      * into larger sorted runs (pinning W input blocks + 1 output block = M max):
-     *   - Pass 1 reads runs straight from .isam (blocks 1..l1) and writes merged
-     *     runs of length M*W into Temp File A.
-     *   - Pass 2 reads from Temp File A and writes runs of length M*W^2 into Temp File B.
-     *   - Pass 3 wipes Temp File A, reads from Temp File B, and writes into Temp File A.
-     *   - Repeats until run_len >= l1 (meaning the entire file is 1 single sorted run).
+     * - Pass 1 reads runs straight from .isam (blocks 1..l1) and writes merged
+     * runs of length M*W into Temp File A.
+     * - Pass 2 reads from Temp File A and writes runs of length M*W^2 into Temp File B.
+     * - Pass 3 wipes Temp File A, reads from Temp File B, and writes into Temp File A.
+     * - Repeats until run_len >= l1 (meaning the entire file is 1 single sorted run).
      */
     if ( l1 > M ){
-        int W = M - 1;       /* max runs merged simultaneously (1 slot reserved for output) */
+        int W = M - 1;          /* max runs merged simultaneously (1 slot reserved for output) */
         long run_len = (long)M; /* current sorted run length in blocks (64-bit avoids overflow) */
 
         /*
          * Build unique hidden temp filenames scoped by process ID and file descriptor
          * so concurrent runs or leftover files from a previous crash never collide.
          */
-        snprintf(tmp_name[0], sizeof(tmp_name[0]), ".isam_sort_%ld_%d_A.tmp", (long)getpid(), desc);
-        snprintf(tmp_name[1], sizeof(tmp_name[1]), ".isam_sort_%ld_%d_B.tmp", (long)getpid(), desc);
+        int n0 = snprintf(tmp_name[0], sizeof(tmp_name[0]), "%s/.isam_sort_%ld_%d_A.tmp", DBSH_DATA_DIR, (long)getpid(), desc);
+        int n1 = snprintf(tmp_name[1], sizeof(tmp_name[1]), "%s/.isam_sort_%ld_%d_B.tmp", DBSH_DATA_DIR, (long)getpid(), desc);
+        if ( n0 < 0 || (size_t)n0 >= sizeof(tmp_name[0]) || n1 < 0 || (size_t)n1 >= sizeof(tmp_name[1]) ){
+            goto cleanup_error;
+        }
         remove(tmp_name[0]);
         remove(tmp_name[1]);
 
@@ -1515,13 +1501,13 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
 
         /*
          * Pass 1 starts reading directly from the .isam file:
-         *   in_base = 1 because Level 1 starts at physical block 1 (block 0 is metadata).
+         * in_base = 1 because Level 1 starts at physical block 1 (block 0 is metadata).
          * On all subsequent passes we read from a temp file, where in_base = 0.
          */
         int in_desc = desc;
         long in_base = 1;
-        int out_idx = 0;      /* currently writing to tmp_desc[0] (Temp File A) */
-        int final_desc = -1;  /* will hold the fd containing the final sorted run */
+        int out_idx = 0;    /* currently writing to tmp_desc[0] (Temp File A) */
+        int final_desc = -1; /* will hold the fd containing the final sorted run */
 
         /* Keep doing merge passes until one run covers all l1 blocks */
         while ( run_len < (long)l1 ){
@@ -1547,10 +1533,10 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
 
             /*
              * More passes are needed -> flip ping-pong roles:
-             *   - The file we JUST wrote (`out_idx`) becomes the next pass's INPUT.
-             *   - The OTHER temp slot (`1 - out_idx`) is closed, deleted, and
-             *     recreated empty so it becomes the next pass's clean OUTPUT
-             *     (preventing stale blocks from 2 passes ago from lingering).
+             * - The file we JUST wrote (`out_idx`) becomes the next pass's INPUT.
+             * - The OTHER temp slot (`1 - out_idx`) is closed, deleted, and
+             * recreated empty so it becomes the next pass's clean OUTPUT
+             * (preventing stale blocks from 2 passes ago from lingering).
              */
             int next_in_idx = out_idx;
             int next_out_idx = 1 - out_idx;
@@ -1581,7 +1567,7 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
 
             /* Point the next pass's reader at the file we just finished writing */
             in_desc = tmp_desc[next_in_idx];
-            in_base = 0;          /* temp files have no metadata block, so they start at block 0 */
+            in_base = 0; /* temp files have no metadata block, so they start at block 0 */
             out_idx = next_out_idx;
         }
 
@@ -1597,12 +1583,12 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
          * (bufs[0] for reading the temp block, bufs[1] for overwriting the .isam block).
          */
         for ( int i = 0; i < l1; i++ ){
-            if ( isam_bf_get_block(final_desc, i, bufs[0]) != BF_OK ){
+            if ( db_bf_get_block(final_desc, i, bufs[0]) != BF_OK ){
                 goto cleanup_error;
             }
             buf_pinned[0] = 1;
 
-            if ( isam_bf_get_block(desc, i + 1, bufs[1]) != BF_OK ){
+            if ( db_bf_get_block(desc, i + 1, bufs[1]) != BF_OK ){
                 goto cleanup_error;
             }
             buf_pinned[1] = 1;
@@ -1618,12 +1604,12 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
             BF_Block_SetDirty(bufs[1]);
 
             /* Unpin both blocks immediately before moving to the next block */
-            if ( isam_bf_unpin_block(bufs[1]) != BF_OK ){
+            if ( db_bf_unpin_block(bufs[1]) != BF_OK ){
                 goto cleanup_error;
             }
             buf_pinned[1] = 0;
 
-            if ( isam_bf_unpin_block(bufs[0]) != BF_OK ){
+            if ( db_bf_unpin_block(bufs[0]) != BF_OK ){
                 goto cleanup_error;
             }
             buf_pinned[0] = 0;
@@ -1680,7 +1666,7 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
 cleanup_error:
     for ( int i = 0; i < M; i++ ){
         if ( buf_pinned[i] == 1 ){
-            isam_bf_unpin_block(bufs[i]);
+            db_bf_unpin_block(bufs[i]);
         }
         if ( bufs[i] != NULL ){
             BF_Block_Destroy(&bufs[i]);
@@ -1703,7 +1689,7 @@ cleanup_error:
     return ISAM_ERROR;
 }
 
-ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, int *retBlockID){
+ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, const void *value, int operation, int *retBlockID){
     /* Ελέγχοςγια τους δείκτες εξόδου και τιμής και οτι ο τελεστής op επιτρέπεται*/
     if(value==NULL || retBlockID==NULL || !is_valid_op(operation)){
         ISAM_errno=ISAM_ERROR;
@@ -1721,6 +1707,15 @@ ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, 
     ISAM_info *info=slot->info;
     ISAM_Iterator *it=&slot->iter;
 
+    if ( info->attr_type == TYPE_FLOAT ){
+        float f = 0.0f;
+        memcpy(&f, value, sizeof(float));
+        if ( f != f ){
+            ISAM_errno = ISAM_ERROR;
+            return ISAM_ERROR;
+        }
+    }
+
     /* Αν το ευρετήριο δεν έχει εγγραφές ή blocks 1ου επιπέδου δεν έχουμε αποτέλεσμα */
     if(info->total_entries<=0 || info->level1_blocks<=0){
         it->active=0;
@@ -1729,15 +1724,15 @@ ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, 
     }
 
     /* Αν είναι νέα αναζήτηση αρχικοποιούμε ξανά τη θέση εκκίνησης */
-    if(iter_query_changed(it, value, operation, info->attr_id, info->attr_len)){
-        iter_save_query(it, value, operation, info->attr_id, info->attr_len);
+    if(iter_query_changed(it, value, operation, info->attr_type, info->attr_len)){
+        iter_save_query(it, value, operation, info->attr_type, info->attr_len);
 
         /*Αν είναι ταξινομημένος ο δείκτης*/
         if(info->is_sorted){
-        /*Το LESS_THAN ξεκινά από την αρχή του Level 1*/
-            if(operation==LESS_THAN){
+            /*Το LESS_THAN και LESS_EQUAL ξεκινούν από την αρχή του Level 1*/
+            if(operation==LESS_THAN || operation==LESS_EQUAL){
                 it->current_block=1;
-            }else if(operation==EQUAL){ /*τα EQUAL και GREATER_THAN ζητούν από το Level 2 το κατάλληλο block εκκίνησης*/
+            }else if(operation==EQUAL || operation==GREATER_EQUAL){ /*τα EQUAL και GREATER_EQUAL ζητούν από το Level 2 το κατάλληλο block εκκίνησης*/
                 it->current_block=find_l1_start_block_sorted(slot, value, 1);
             }else{
                 it->current_block=find_l1_start_block_sorted(slot, value, 0);
@@ -1762,7 +1757,7 @@ ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, 
     /* Σαρώνουμε τα blocks του Level 1 από το τρέχον block μέχρι το τελευταίο block του Level 1. */
     for(int b=it->current_block; b<=info->level1_blocks; b++){
         /* Καρφιτσώνουμε το block b του αρχείου ISAM*/
-        if(isam_bf_get_block(IndexFileDesc, b, block) != BF_OK){
+        if(db_bf_get_block(IndexFileDesc, b, block) != BF_OK){
             BF_Block_Destroy(&block);
             ISAM_errno=ISAM_ERROR;
             return ISAM_ERROR;
@@ -1785,8 +1780,8 @@ ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, 
             }
 
             /* Σε ταξινομημένο ευρετήριο, αν περάσουμε το όριο της τιμής, σταματάμε νωρίς*/
-            if(info->is_sorted && should_stop_early_sorted(entry, value, operation, info->attr_id, info->attr_len)){
-                isam_bf_unpin_block(block);
+            if(info->is_sorted && should_stop_early_sorted(entry, value, operation, info->attr_type, info->attr_len)){
+                db_bf_unpin_block(block);
                 BF_Block_Destroy(&block);
                 it->active=0;
 
@@ -1795,13 +1790,13 @@ ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, 
             }
 
             /* Αν η καταχώρηση ικανοποιεί τη συνθήκη, αποθηκεύουμε θέση, επιστρέφουμε το blockID του αρχείου δεδομένων και κάουμε unpin το block πριν βγούμε. */
-            if(key_matches_op(entry, value, operation, info->attr_id, info->attr_len)){
+            if(key_matches_op(entry, value, operation, info->attr_type, info->attr_len)){
                 int heap_bid=read_entry_block_id(entry, info->attr_len);
                 it->current_block=b;
                 it->current_slot=s;
                 *retBlockID=heap_bid;
 
-                if(isam_bf_unpin_block(block)!=BF_OK){
+                if(db_bf_unpin_block(block)!=BF_OK){
                     BF_Block_Destroy(&block);
                     ISAM_errno=ISAM_ERROR;
                     return ISAM_ERROR;
@@ -1814,7 +1809,7 @@ ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, 
         }
 
         /* Αν δεν βρέθηκε ταίρι στο block b, το κάνουμε unpin πριν περάσουμε στο επόμενο. */
-        if(isam_bf_unpin_block(block)!=BF_OK){
+        if(db_bf_unpin_block(block)!=BF_OK){
             BF_Block_Destroy(&block);
             ISAM_errno=ISAM_ERROR;
             return ISAM_ERROR;
@@ -1828,8 +1823,24 @@ ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, 
     return ISAM_EOVAL;
 }
 
+ISAM_ErrorCode ISAM_GetBlockCount(int indexFileDesc, int *outBlockCount) {
+    if ( outBlockCount == NULL ){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
 
-void ISAM_PrintError(char *ErrorString) {
+    ISAM_OpenFile *slot = find_slot_by_desc(indexFileDesc);
+    if ( slot == NULL || slot->info == NULL ){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    *outBlockCount = 1 + slot->info->level1_blocks + slot->info->level2_blocks;
+    ISAM_errno = ISAM_OK;
+    return ISAM_OK;
+}
+
+void ISAM_PrintError(const char *ErrorString) {
     const char *message = NULL;
 
     switch (ISAM_errno)
