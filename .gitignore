@@ -1,0 +1,19 @@
+cat << 'EOF' > .gitignore
+# Build outputs
+bin/
+build/
+.dist/
+*.o
+
+# Runtime database directory (keep folder, ignore generated files)
+data/*
+!data/.gitkeep
+
+# Editors & archives
+.vscode/
+*.swp
+*.zip
+*.7z
+EOF
+
+touch data/.gitkeep
