@@ -4,7 +4,7 @@ LDFLAGS = -Llib -lbf -Wl,-rpath,lib
 
 BIN_DIR = bin
 
-.PHONY: all clean test_isam
+.PHONY: all clean test_isam test_sort
 
 all: $(BIN_DIR)/dbsh
 
@@ -19,5 +19,12 @@ test_isam: $(BIN_DIR) src/bf_utils.c src/isam.c tests/test_isam.c
 	mkdir -p data
 	./$(BIN_DIR)/test_isam
 
+$(BIN_DIR)/test_sort: $(BIN_DIR) src/bf_utils.c src/isam.c src/sort.c tests/test_sort.c include/common.h include/hp_file.h include/catalog.h include/isam.h include/sort.h
+	mkdir -p data
+	$(CC) $(CFLAGS) -o $@ src/bf_utils.c src/isam.c src/sort.c tests/test_sort.c $(LDFLAGS)
+
+test_sort: $(BIN_DIR)/test_sort
+	./$(BIN_DIR)/test_sort
+
 clean:
-	rm -rf $(BIN_DIR) data/*.isam data/*.tabl data/.*.tmp
+	rm -rf $(BIN_DIR) data/*.isam data/*.tabl data/.*.tmp data/.*.tabl
